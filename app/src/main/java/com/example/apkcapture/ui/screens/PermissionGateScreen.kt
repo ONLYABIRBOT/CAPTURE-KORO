@@ -134,8 +134,8 @@ fun PermissionGateScreen(
                 ) {
                     GateFeatureRow(
                         icon = Icons.Rounded.FolderOpen,
-                        title = "Scan .apk Files Directly",
-                        subtitle = "Lists APK packages across Downloads, Documents, Storage, and readable data folders."
+                        title = "All Files & Every Folder",
+                        subtitle = "Browse, preview, and select .apk, .txt, .py, .json, and all files across Downloads, Documents, Storage, and readable data folders."
                     )
                     GateFeatureRow(
                         icon = Icons.Rounded.Timeline,

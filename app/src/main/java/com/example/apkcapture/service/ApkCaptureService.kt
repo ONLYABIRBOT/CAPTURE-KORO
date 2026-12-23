@@ -106,14 +106,19 @@ class ApkCaptureService : Service() {
             stopObserverAndCallbacks()
         }
 
-        val apkFile = File(apkPath)
-        val parentDir = apkFile.parentFile ?: run {
-            CaptureSessionManager.onError("Unable to resolve parent directory for $apkName.")
-            stopSelf()
-            return
+        val targetFile = File(apkPath)
+        val watchingDirectory = targetFile.isDirectory
+        val parentDir = if (watchingDirectory) {
+            targetFile
+        } else {
+            targetFile.parentFile ?: run {
+                CaptureSessionManager.onError("Unable to resolve parent directory for $apkName.")
+                stopSelf()
+                return
+            }
         }
 
-        targetApkFile = apkFile
+        targetApkFile = targetFile
         watchDirFile = parentDir
         isCapturing.set(true)
         fileSnapshots.clear()
@@ -142,20 +147,26 @@ class ApkCaptureService : Service() {
             val dir = storageRepo.createSessionDir(apkName, startedAt)
             sessionDir = dir
 
-            val exists = apkFile.exists() && apkFile.isFile
-            val initialSize = if (exists) apkFile.length() else 0L
-            val initialHash = if (exists) HashAndFileUtils.computeSha256(apkFile) else null
+            val exists = targetFile.exists() && targetFile.isFile
+            val initialSize = if (exists) targetFile.length() else 0L
+            val initialHash = if (exists) HashAndFileUtils.computeSha256(targetFile) else null
 
             // Snapshot sibling files' sizes immediately; compute hashes lazily on change for speed.
             parentDir.listFiles()?.forEach { sibling ->
                 if (sibling.isFile) {
                     val key = canonicalOrAbsolute(sibling)
-                    val hash = if (key == canonicalOrAbsolute(apkFile)) initialHash else null
+                    val hash = if (!watchingDirectory && key == canonicalOrAbsolute(targetFile)) initialHash else null
                     fileSnapshots[key] = FileSnapshot(sibling.length(), hash)
                 }
             }
             if (exists) {
-                fileSnapshots[canonicalOrAbsolute(apkFile)] = FileSnapshot(initialSize, initialHash)
+                fileSnapshots[canonicalOrAbsolute(targetFile)] = FileSnapshot(initialSize, initialHash)
+            }
+
+            val startNote = if (watchingDirectory) {
+                "Watching ALL files in folder ${parentDir.absolutePath} (FileObserver + SHA-256, no screen recording)"
+            } else {
+                "Watching ${targetFile.name} & siblings in ${parentDir.absolutePath} (FileObserver + SHA-256, no screen recording)"
             }
 
             val startEvent = CaptureEvent(
@@ -163,13 +174,13 @@ class ApkCaptureService : Service() {
                 timestampMs = startedAt,
                 type = CaptureEventType.SESSION_START,
                 fileName = apkName,
-                filePath = apkFile.absolutePath,
-                isTargetApk = true,
+                filePath = targetFile.absolutePath,
+                isTargetApk = !watchingDirectory,
                 sizeAfter = initialSize,
                 sha256After = initialHash,
                 appState = CaptureSessionManager.currentAppStateLabel(),
                 activeForegroundMs = 0L,
-                note = "Watching ${parentDir.absolutePath} (FileObserver + SHA-256, no screen recording)",
+                note = startNote,
                 inferredReason = "Session initialized with baseline snapshot.",
                 confidence = CorrelationConfidence.NONE
             )
@@ -178,7 +189,7 @@ class ApkCaptureService : Service() {
             val meta = CaptureSessionMeta(
                 sessionId = dir.name,
                 apkName = apkName,
-                apkPath = apkFile.absolutePath,
+                apkPath = targetFile.absolutePath,
                 watchDir = parentDir.absolutePath,
                 startedAtMs = startedAt,
                 eventCount = 1,
@@ -279,7 +290,9 @@ class ApkCaptureService : Service() {
         val meta = currentMeta ?: return
 
         val fileKey = canonicalOrAbsolute(file)
-        val isTarget = fileKey == canonicalOrAbsolute(targetFile) ||
+        val watchingDirectory = targetFile.isDirectory
+        val isTarget = watchingDirectory ||
+            fileKey == canonicalOrAbsolute(targetFile) ||
             file.name.equals(targetFile.name, ignoreCase = true)
 
         val previous = fileSnapshots[fileKey]
@@ -336,7 +349,7 @@ class ApkCaptureService : Service() {
             sha256Changed = shaChanged,
             appState = appState,
             activeForegroundMs = activeMs,
-            note = if (isTarget) "Selected APK" else "Sibling file in watched directory",
+            note = if (watchingDirectory) "Watched folder file" else if (isTarget) "Selected target file" else "Sibling file in watched directory",
             inferredReason = correlation.inferredReason,
             confidence = correlation.confidence,
             correlatedEventId = correlation.correlatedEventId
@@ -350,8 +363,8 @@ class ApkCaptureService : Service() {
             hashChangeCount = hashChangeCounter.get(),
             tagCount = tagCounter.get(),
             activeForegroundMs = activeMs,
-            finalSha256 = if (isTarget) newHash ?: meta.finalSha256 else meta.finalSha256,
-            finalSizeBytes = if (isTarget) newSize else meta.finalSizeBytes
+            finalSha256 = if (!watchingDirectory && isTarget) newHash ?: meta.finalSha256 else meta.finalSha256,
+            finalSizeBytes = if (!watchingDirectory && isTarget) newSize else meta.finalSizeBytes
         )
         currentMeta = updatedMeta
 
@@ -369,6 +382,58 @@ class ApkCaptureService : Service() {
         val dir = sessionDir ?: return
         val meta = currentMeta ?: return
         val targetFile = targetApkFile ?: return
+
+        if (targetFile.isDirectory) {
+            val files = targetFile.listFiles()?.filter { it.isFile }.orEmpty()
+            val currentKeys = files.map { canonicalOrAbsolute(it) }.toSet()
+            var changedAny = false
+            for (f in files) {
+                val k = canonicalOrAbsolute(f)
+                val prev = fileSnapshots[k]
+                val sz = f.length()
+                if (prev == null) {
+                    changedAny = true
+                    processFileEvent(CaptureEventType.CREATE, f, targetFile)
+                } else if (prev.sizeBytes != sz) {
+                    changedAny = true
+                    processFileEvent(CaptureEventType.MODIFY, f, targetFile)
+                }
+            }
+            val deletedKeys = fileSnapshots.keys.filter { it !in currentKeys }
+            for (dk in deletedKeys) {
+                changedAny = true
+                processFileEvent(CaptureEventType.DELETE, File(dk), targetFile)
+            }
+            if (!changedAny) {
+                val now = System.currentTimeMillis()
+                val verifyEvent = CaptureEvent(
+                    id = newEventId(),
+                    timestampMs = now,
+                    type = CaptureEventType.VERIFY,
+                    fileName = targetFile.name,
+                    filePath = targetFile.absolutePath,
+                    isTargetApk = false,
+                    appState = CaptureSessionManager.currentAppStateLabel(),
+                    activeForegroundMs = CaptureSessionManager.currentActiveForegroundMs(),
+                    note = "Folder scan complete (${files.size} files unchanged)",
+                    inferredReason = "All files in watched folder match baseline sizes.",
+                    confidence = CorrelationConfidence.HIGH
+                )
+                val totalEvents = eventCounter.incrementAndGet()
+                val totalFileEvents = fileEventCounter.incrementAndGet()
+                val updatedMeta = meta.copy(
+                    eventCount = totalEvents,
+                    fileEventCount = totalFileEvents,
+                    activeForegroundMs = CaptureSessionManager.currentActiveForegroundMs()
+                )
+                currentMeta = updatedMeta
+                storageRepo.appendEvent(dir, verifyEvent)
+                storageRepo.writeSessionMeta(dir, updatedMeta)
+                CaptureSessionManager.onEventRecorded(updatedMeta, verifyEvent, netTargetDelta.get())
+                updateNotification(updatedMeta.apkName, totalEvents, "Folder verified (${files.size} files)")
+            }
+            return
+        }
 
         val key = canonicalOrAbsolute(targetFile)
         val previous = fileSnapshots[key]

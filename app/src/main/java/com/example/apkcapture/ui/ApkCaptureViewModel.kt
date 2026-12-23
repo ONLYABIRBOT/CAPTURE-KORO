@@ -5,12 +5,15 @@ import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.apkcapture.data.ApkScanner
+import com.example.apkcapture.data.QuickFolderShortcut
 import com.example.apkcapture.data.SessionStorageRepository
 import com.example.apkcapture.data.StoragePermissionHelper
+import com.example.apkcapture.data.TextPreviewResult
 import com.example.apkcapture.model.ApkFileEntry
 import com.example.apkcapture.model.ApkSourceBucket
 import com.example.apkcapture.model.CaptureEvent
 import com.example.apkcapture.model.CaptureSessionMeta
+import com.example.apkcapture.model.FileCategory
 import com.example.apkcapture.model.LiveCaptureState
 import com.example.apkcapture.service.CaptureSessionManager
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -19,6 +22,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.File
 
 enum class ApkSortOrder(val label: String) {
     NEWEST("Newest"),
@@ -26,17 +30,36 @@ enum class ApkSortOrder(val label: String) {
     NAME("Name")
 }
 
+enum class BrowserMode(val label: String) {
+    ALL_FILES("All Files"),
+    FOLDERS("Folders")
+}
+
 data class BrowserUiState(
     val hasStorageAccess: Boolean = false,
+    val mode: BrowserMode = BrowserMode.ALL_FILES,
     val isScanning: Boolean = false,
     val allApks: List<ApkFileEntry> = emptyList(),
     val filteredApks: List<ApkFileEntry> = emptyList(),
     val searchQuery: String = "",
     val selectedBucket: ApkSourceBucket? = null,
+    val selectedCategory: FileCategory? = null,
     val sortOrder: ApkSortOrder = ApkSortOrder.NEWEST,
+    val includeHidden: Boolean = true,
     val selectedApk: ApkFileEntry? = null,
     val isEnrichingSelection: Boolean = false,
-    val lastScanCount: Int? = null
+    val lastScanCount: Int? = null,
+    // Folder explorer state
+    val currentFolderPath: String = "",
+    val folderEntries: List<ApkFileEntry> = emptyList(),
+    val isLoadingFolder: Boolean = false,
+    val folderError: String? = null,
+    val quickFolders: List<QuickFolderShortcut> = emptyList(),
+    // File preview modal state
+    val previewTarget: ApkFileEntry? = null,
+    val previewResult: TextPreviewResult? = null,
+    val isLoadingPreview: Boolean = false,
+    val previewError: String? = null
 )
 
 data class SessionsUiState(
@@ -54,7 +77,11 @@ class ApkCaptureViewModel(application: Application) : AndroidViewModel(applicati
     private val storageRepo = SessionStorageRepository(application)
 
     private val _browserState = MutableStateFlow(
-        BrowserUiState(hasStorageAccess = StoragePermissionHelper.hasAllFilesAccess(application))
+        BrowserUiState(
+            hasStorageAccess = StoragePermissionHelper.hasAllFilesAccess(application),
+            currentFolderPath = scanner.externalRootPath(),
+            quickFolders = scanner.buildQuickFolders()
+        )
     )
     val browserState: StateFlow<BrowserUiState> = _browserState.asStateFlow()
 
@@ -72,6 +99,7 @@ class ApkCaptureViewModel(application: Application) : AndroidViewModel(applicati
     init {
         if (_browserState.value.hasStorageAccess) {
             scanApks()
+            openFolder(scanner.externalRootPath())
         }
         loadSessions()
 
@@ -100,15 +128,34 @@ class ApkCaptureViewModel(application: Application) : AndroidViewModel(applicati
         _browserState.update { it.copy(hasStorageAccess = granted) }
         if (granted && (!previouslyGranted || _browserState.value.lastScanCount == null)) {
             scanApks()
+            openFolder(_browserState.value.currentFolderPath.ifBlank { scanner.externalRootPath() })
+        }
+    }
+
+    fun setBrowserMode(mode: BrowserMode) {
+        _browserState.update { it.copy(mode = mode, selectedApk = null) }
+        if (mode == BrowserMode.FOLDERS) {
+            openFolder(_browserState.value.currentFolderPath.ifBlank { scanner.externalRootPath() })
+        }
+    }
+
+    fun toggleHiddenFiles() {
+        val nextHidden = !_browserState.value.includeHidden
+        _browserState.update { it.copy(includeHidden = nextHidden) }
+        if (_browserState.value.mode == BrowserMode.FOLDERS) {
+            openFolder(_browserState.value.currentFolderPath)
+        } else {
+            scanApks()
         }
     }
 
     fun scanApks() {
         if (_browserState.value.isScanning) return
+        val includeHidden = _browserState.value.includeHidden
         viewModelScope.launch {
             _browserState.update { it.copy(isScanning = true) }
             try {
-                val results = scanner.scanAllApks()
+                val results = scanner.scanAllFiles(includeHidden = includeHidden)
                 val currentSelection = _browserState.value.selectedApk?.path
                 val updatedSelection = results.firstOrNull { it.path == currentSelection }
                 _browserState.update { state ->
@@ -129,6 +176,52 @@ class ApkCaptureViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun openFolder(path: String) {
+        val includeHidden = _browserState.value.includeHidden
+        _browserState.update {
+            it.copy(
+                currentFolderPath = path,
+                isLoadingFolder = true,
+                folderError = null
+            )
+        }
+        viewModelScope.launch {
+            val result = scanner.listDirectoryContents(path, includeHidden = includeHidden)
+            result.fold(
+                onSuccess = { entries ->
+                    _browserState.update { state ->
+                        if (state.currentFolderPath == path) {
+                            state.copy(
+                                folderEntries = entries,
+                                isLoadingFolder = false,
+                                folderError = null
+                            )
+                        } else state
+                    }
+                },
+                onFailure = { error ->
+                    _browserState.update { state ->
+                        if (state.currentFolderPath == path) {
+                            state.copy(
+                                folderEntries = emptyList(),
+                                isLoadingFolder = false,
+                                folderError = error.localizedMessage ?: "Folder cannot be opened."
+                            )
+                        } else state
+                    }
+                }
+            )
+        }
+    }
+
+    fun navigateUpFolder(): Boolean {
+        val current = _browserState.value.currentFolderPath
+        val parent = File(current).parent ?: return false
+        if (parent == current) return false
+        openFolder(parent)
+        return true
+    }
+
     fun updateSearchQuery(query: String) {
         _browserState.update { state ->
             val next = state.copy(searchQuery = query)
@@ -143,6 +236,13 @@ class ApkCaptureViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun selectCategory(category: FileCategory?) {
+        _browserState.update { state ->
+            val next = state.copy(selectedCategory = category)
+            next.copy(filteredApks = applyFilters(next))
+        }
+    }
+
     fun setSortOrder(order: ApkSortOrder) {
         _browserState.update { state ->
             val next = state.copy(sortOrder = order)
@@ -151,18 +251,24 @@ class ApkCaptureViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun selectApk(entry: ApkFileEntry) {
-        _browserState.update { it.copy(selectedApk = entry, isEnrichingSelection = true) }
-        viewModelScope.launch {
-            val enriched = scanner.enrichMetadata(entry)
-            _browserState.update { state ->
-                val updatedList = state.allApks.map { if (it.path == enriched.path) enriched else it }
-                val updatedSelected = if (state.selectedApk?.path == enriched.path) enriched else state.selectedApk
-                val next = state.copy(
-                    allApks = updatedList,
-                    selectedApk = updatedSelected,
-                    isEnrichingSelection = false
-                )
-                next.copy(filteredApks = applyFilters(next))
+        if (entry.isDirectory) {
+            openFolder(entry.path)
+            return
+        }
+        _browserState.update { it.copy(selectedApk = entry, isEnrichingSelection = entry.fileCategory == FileCategory.APK) }
+        if (entry.fileCategory == FileCategory.APK) {
+            viewModelScope.launch {
+                val enriched = scanner.enrichMetadata(entry)
+                _browserState.update { state ->
+                    val updatedList = state.allApks.map { if (it.path == enriched.path) enriched else it }
+                    val updatedSelected = if (state.selectedApk?.path == enriched.path) enriched else state.selectedApk
+                    val next = state.copy(
+                        allApks = updatedList,
+                        selectedApk = updatedSelected,
+                        isEnrichingSelection = false
+                    )
+                    next.copy(filteredApks = applyFilters(next))
+                }
             }
         }
     }
@@ -171,15 +277,57 @@ class ApkCaptureViewModel(application: Application) : AndroidViewModel(applicati
         _browserState.update { it.copy(selectedApk = null, isEnrichingSelection = false) }
     }
 
+    fun openTextPreview(entry: ApkFileEntry) {
+        _browserState.update {
+            it.copy(
+                previewTarget = entry,
+                previewResult = null,
+                isLoadingPreview = true,
+                previewError = null
+            )
+        }
+        viewModelScope.launch {
+            val result = scanner.readTextPreview(entry)
+            result.fold(
+                onSuccess = { preview ->
+                    _browserState.update {
+                        it.copy(previewResult = preview, isLoadingPreview = false)
+                    }
+                },
+                onFailure = { err ->
+                    _browserState.update {
+                        it.copy(
+                            isLoadingPreview = false,
+                            previewError = err.localizedMessage ?: "Unable to read file content."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun closeTextPreview() {
+        _browserState.update {
+            it.copy(
+                previewTarget = null,
+                previewResult = null,
+                isLoadingPreview = false,
+                previewError = null
+            )
+        }
+    }
+
     private fun applyFilters(state: BrowserUiState): List<ApkFileEntry> {
         val q = state.searchQuery.trim().lowercase()
         val filtered = state.allApks.filter { entry ->
             val matchesBucket = state.selectedBucket == null || entry.sourceBucket == state.selectedBucket
+            val matchesCategory = state.selectedCategory == null || entry.fileCategory == state.selectedCategory
             val matchesQuery = q.isEmpty() ||
                 entry.name.lowercase().contains(q) ||
                 entry.path.lowercase().contains(q) ||
+                entry.extension.lowercase().contains(q) ||
                 (entry.packageName?.lowercase()?.contains(q) == true)
-            matchesBucket && matchesQuery
+            matchesBucket && matchesCategory && matchesQuery
         }
         return when (state.sortOrder) {
             ApkSortOrder.NEWEST -> filtered.sortedByDescending { it.lastModifiedMs }
@@ -191,6 +339,12 @@ class ApkCaptureViewModel(application: Application) : AndroidViewModel(applicati
     fun startCapture(context: Context, entry: ApkFileEntry) {
         CaptureSessionManager.startCapture(context, entry.path, entry.name)
         _snackbarMessage.value = "Monitoring ${entry.name} (FileObserver active)"
+    }
+
+    fun startWatchingFolder(context: Context, folderPath: String) {
+        val folderName = File(folderPath).name.ifBlank { "storage_root" }
+        CaptureSessionManager.startCapture(context, folderPath, folderName)
+        _snackbarMessage.value = "Watching all files in $folderName"
     }
 
     fun stopCapture(context: Context) {

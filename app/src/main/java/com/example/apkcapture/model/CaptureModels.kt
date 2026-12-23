@@ -10,6 +10,43 @@ enum class ApkSourceBucket(val label: String) {
     INTERNAL("App Storage")
 }
 
+enum class FileCategory(val label: String) {
+    APK("APK"),
+    TEXT("TXT / Docs"),
+    CODE("Code / PY"),
+    DATA("JSON / DB"),
+    ARCHIVE("Archive"),
+    OTHER("Other");
+
+    companion object {
+        private val textExts = setOf("txt", "md", "log", "csv", "rtf", "ini", "cfg", "conf", "env", "properties", "toml", "yaml", "yml", "pdf", "doc", "docx")
+        private val codeExts = setOf("py", "pyw", "kt", "kts", "java", "js", "ts", "jsx", "tsx", "c", "cpp", "h", "hpp", "cs", "go", "rs", "rb", "php", "sh", "bash", "bat", "ps1", "html", "css", "scss", "sql", "smali", "gradle")
+        private val dataExts = setOf("json", "jsonl", "xml", "db", "sqlite", "sqlite3", "realm", "pb", "bin", "dat", "plist", "prefs", "so", "dex", "arsc")
+        private val archiveExts = setOf("zip", "tar", "gz", "tgz", "rar", "7z", "bz2", "xz", "jar", "aar", "obb", "xapk", "apks", "apkm")
+
+        fun fromExtension(ext: String): FileCategory {
+            val clean = ext.lowercase()
+            return when {
+                clean == "apk" -> APK
+                clean in textExts -> TEXT
+                clean in codeExts -> CODE
+                clean in dataExts -> DATA
+                clean in archiveExts -> ARCHIVE
+                else -> OTHER
+            }
+        }
+
+        fun isTextPreviewable(ext: String): Boolean {
+            val clean = ext.lowercase()
+            return clean in textExts ||
+                clean in codeExts ||
+                clean == "json" || clean == "jsonl" || clean == "xml" ||
+                clean == "plist" || clean == "svg" || clean == "gitignore" ||
+                clean == "pro" || clean == "txt"
+        }
+    }
+}
+
 data class ApkFileEntry(
     val name: String,
     val path: String,
@@ -17,6 +54,11 @@ data class ApkFileEntry(
     val sizeBytes: Long,
     val lastModifiedMs: Long,
     val sourceBucket: ApkSourceBucket,
+    val extension: String = name.substringAfterLast('.', "").lowercase(),
+    val isDirectory: Boolean = false,
+    val childCount: Int? = null,
+    val isReadable: Boolean = true,
+    val fileCategory: FileCategory = FileCategory.fromExtension(extension),
     val packageName: String? = null,
     val versionName: String? = null,
     val versionCode: Long? = null,

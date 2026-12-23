@@ -274,16 +274,28 @@ fun ApkCaptureRoot(
                                 activeApkPath = liveState.sessionMeta?.apkPath,
                                 isDarkTheme = isDarkTheme,
                                 onToggleTheme = { viewModel.toggleTheme() },
+                                onModeChange = { viewModel.setBrowserMode(it) },
+                                onToggleHidden = { viewModel.toggleHiddenFiles() },
                                 onRescan = { viewModel.scanApks() },
                                 onSearchChange = { viewModel.updateSearchQuery(it) },
                                 onBucketSelect = { viewModel.selectBucket(it) },
+                                onCategorySelect = { viewModel.selectCategory(it) },
                                 onSortSelect = { viewModel.setSortOrder(it) },
                                 onSelectApk = { viewModel.selectApk(it) },
                                 onClearSelection = { viewModel.clearSelection() },
+                                onOpenFolder = { viewModel.openFolder(it) },
+                                onNavigateUpFolder = { viewModel.navigateUpFolder() },
                                 onStartCapture = { entry ->
                                     viewModel.startCapture(context, entry)
                                     navigateTopLevel(ROUTE_LIVE)
-                                }
+                                },
+                                onWatchFolder = { folderPath ->
+                                    viewModel.startWatchingFolder(context, folderPath)
+                                    navigateTopLevel(ROUTE_LIVE)
+                                },
+                                onPreviewFile = { viewModel.openTextPreview(it) },
+                                onClosePreview = { viewModel.closeTextPreview() },
+                                onCopyMessage = { viewModel.postMessage(it) }
                             )
                         }
 

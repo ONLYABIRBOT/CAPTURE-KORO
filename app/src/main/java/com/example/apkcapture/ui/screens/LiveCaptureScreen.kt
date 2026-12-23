@@ -176,7 +176,7 @@ fun LiveCaptureScreen(
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "Select an .apk file in the Browser tab and tap Start to watch its folder with FileObserver, SHA-256 delta checks, and activity correlation.",
+                    text = "Select any file (.apk, .txt, .py, .json, …) or tap Watch on any folder in the Browser tab to monitor changes with FileObserver, SHA-256 delta checks, and activity correlation.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -194,7 +194,7 @@ fun LiveCaptureScreen(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Browse APK Files")
+                    Text("Browse Storage")
                 }
             }
             return@Box

@@ -4,7 +4,7 @@
     <string name="capture_channel_description">Shows status and controls while monitoring an APK folder for file changes without screen recording.</string>
     <string name="notification_stop_action">Stop</string>
     <string name="permission_gate_title">All Files Access Required</string>
-    <string name="permission_gate_body">APK Capture scans storage and monitors APK folders directly for file events, SHA-256 deltas, and activity correlation. No screenshots or screen recordings are ever captured.</string>
+    <string name="permission_gate_body">APK Capture accesses all storage files (.apk, .txt, .py, .json, and more) and monitors any folder directly for file events, SHA-256 deltas, and activity correlation. No screenshots or screen recordings are ever captured.</string>
     <string name="permission_gate_cta">Grant Access in Settings</string>
     <string name="permission_gate_recheck">Check Again</string>
 </resources>
