@@ -1,0 +1,6 @@
+{
+  "name": "APK Capture",
+  "description": "Analyze APK files and correlate live file changes with SHA-256 deltas and app activity telemetry without screenshots or screen recording.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
