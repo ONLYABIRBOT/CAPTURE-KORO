@@ -17,6 +17,7 @@ import com.example.R
 import com.example.apkcapture.data.CorrelationEngine
 import com.example.apkcapture.data.Formatters
 import com.example.apkcapture.data.HashAndFileUtils
+import com.example.apkcapture.data.SafAccessManager
 import com.example.apkcapture.data.SessionStorageRepository
 import com.example.apkcapture.model.CaptureEvent
 import com.example.apkcapture.model.CaptureEventType
@@ -48,6 +49,7 @@ class ApkCaptureService : Service() {
     private val correlationEngine = CorrelationEngine()
 
     private var fileObserver: FileObserver? = null
+    private var safPollJob: Job? = null
     private var sessionDir: File? = null
     private var currentMeta: CaptureSessionMeta? = null
     private var targetApkFile: File? = null
@@ -216,9 +218,157 @@ class ApkCaptureService : Service() {
                 }
             }
 
-            startFileObserver(parentDir)
-            updateNotification(apkName, 1, "Monitoring ${Formatters.compactPath(parentDir.absolutePath)}")
+            if (SafAccessManager.isProtectedAndroidDir(parentDir.absolutePath) &&
+                SafAccessManager.hasGrantCovering(applicationContext, parentDir.absolutePath)
+            ) {
+                startSafPolling(parentDir, targetFile)
+                updateNotification(apkName, 1, "SAF monitoring ${Formatters.compactPath(parentDir.absolutePath)}")
+            } else {
+                startFileObserver(parentDir)
+                updateNotification(apkName, 1, "Monitoring ${Formatters.compactPath(parentDir.absolutePath)}")
+            }
         }
+    }
+
+    private fun startSafPolling(watchDir: File, targetFile: File) {
+        safPollJob?.cancel()
+        safPollJob = serviceScope.launch {
+            val initialChildren = SafAccessManager.listSafChildren(applicationContext, watchDir.absolutePath, includeHidden = true).orEmpty()
+            val lastSeen = ConcurrentHashMap<String, Triple<Long, Long, String?>>() // path -> (size, lastMod, sha256)
+            initialChildren.filter { !it.isDirectory }.forEach { child ->
+                val hash = if (!targetFile.isDirectory && child.path == targetFile.absolutePath) {
+                    HashAndFileUtils.computeSha256(applicationContext, child.documentUri.toString(), child.sizeBytes)
+                } else null
+                lastSeen[child.path] = Triple(child.sizeBytes, child.lastModifiedMs, hash)
+            }
+
+            while (isCapturing.get()) {
+                delay(3000L)
+                if (!isCapturing.get()) break
+                val currentChildren = SafAccessManager.listSafChildren(applicationContext, watchDir.absolutePath, includeHidden = true)
+                    ?.filter { !it.isDirectory } ?: continue
+                val currentPaths = HashSet<String>(currentChildren.size)
+
+                for (child in currentChildren) {
+                    currentPaths.add(child.path)
+                    val prev = lastSeen[child.path]
+                    if (prev == null) {
+                        val newHash = HashAndFileUtils.computeSha256(applicationContext, child.documentUri.toString(), child.sizeBytes)
+                        lastSeen[child.path] = Triple(child.sizeBytes, child.lastModifiedMs, newHash)
+                        emitSafEvent(
+                            type = CaptureEventType.CREATE,
+                            fileName = child.name,
+                            filePath = child.path,
+                            isTarget = targetFile.isDirectory || child.path == targetFile.absolutePath,
+                            sizeBefore = null,
+                            sizeAfter = child.sizeBytes,
+                            shaBefore = null,
+                            shaAfter = newHash
+                        )
+                    } else if (prev.first != child.sizeBytes || prev.second != child.lastModifiedMs) {
+                        val newHash = HashAndFileUtils.computeSha256(applicationContext, child.documentUri.toString(), child.sizeBytes)
+                        lastSeen[child.path] = Triple(child.sizeBytes, child.lastModifiedMs, newHash)
+                        emitSafEvent(
+                            type = CaptureEventType.MODIFY,
+                            fileName = child.name,
+                            filePath = child.path,
+                            isTarget = targetFile.isDirectory || child.path == targetFile.absolutePath,
+                            sizeBefore = prev.first,
+                            sizeAfter = child.sizeBytes,
+                            shaBefore = prev.third,
+                            shaAfter = newHash
+                        )
+                    }
+                }
+
+                val removedPaths = lastSeen.keys.filter { it !in currentPaths }
+                for (removed in removedPaths) {
+                    val prev = lastSeen.remove(removed)
+                    emitSafEvent(
+                        type = CaptureEventType.DELETE,
+                        fileName = File(removed).name,
+                        filePath = removed,
+                        isTarget = targetFile.isDirectory || removed == targetFile.absolutePath,
+                        sizeBefore = prev?.first,
+                        sizeAfter = 0L,
+                        shaBefore = prev?.third,
+                        shaAfter = null
+                    )
+                }
+            }
+        }
+    }
+
+    private fun emitSafEvent(
+        type: CaptureEventType,
+        fileName: String,
+        filePath: String,
+        isTarget: Boolean,
+        sizeBefore: Long?,
+        sizeAfter: Long,
+        shaBefore: String?,
+        shaAfter: String?
+    ) {
+        val dir = sessionDir ?: return
+        val meta = currentMeta ?: return
+        val now = System.currentTimeMillis()
+        val appState = CaptureSessionManager.currentAppStateLabel()
+        val activeMs = CaptureSessionManager.currentActiveForegroundMs()
+        val sizeDelta = if (sizeBefore != null) sizeAfter - sizeBefore else sizeAfter
+        val shaChanged = when {
+            type == CaptureEventType.DELETE && shaBefore != null -> true
+            shaBefore != null && shaAfter != null -> !shaBefore.equals(shaAfter, ignoreCase = true)
+            type == CaptureEventType.CREATE && shaAfter != null -> true
+            else -> null
+        }
+
+        if (shaChanged == true) hashChangeCounter.incrementAndGet()
+        if (isTarget) netTargetDelta.addAndGet(sizeDelta)
+
+        val correlation = correlationEngine.correlateFileEvent(
+            type = type,
+            fileName = fileName,
+            timestampMs = now,
+            sizeDelta = sizeDelta,
+            sha256Changed = shaChanged,
+            appState = appState
+        )
+
+        val event = CaptureEvent(
+            id = newEventId(),
+            timestampMs = now,
+            type = type,
+            fileName = fileName,
+            filePath = filePath,
+            isTargetApk = isTarget,
+            sizeBefore = sizeBefore,
+            sizeAfter = sizeAfter,
+            sizeDelta = sizeDelta,
+            sha256Before = shaBefore,
+            sha256After = shaAfter,
+            sha256Changed = shaChanged,
+            appState = appState,
+            activeForegroundMs = activeMs,
+            note = "SAF Android/data monitor",
+            inferredReason = correlation.inferredReason,
+            confidence = correlation.confidence,
+            correlatedEventId = correlation.correlatedEventId
+        )
+
+        val totalEvents = eventCounter.incrementAndGet()
+        val totalFileEvents = fileEventCounter.incrementAndGet()
+        val updatedMeta = meta.copy(
+            eventCount = totalEvents,
+            fileEventCount = totalFileEvents,
+            hashChangeCount = hashChangeCounter.get(),
+            tagCount = tagCounter.get(),
+            activeForegroundMs = activeMs
+        )
+        currentMeta = updatedMeta
+        storageRepo.appendEvent(dir, event)
+        storageRepo.writeSessionMeta(dir, updatedMeta)
+        CaptureSessionManager.onEventRecorded(updatedMeta, event, netTargetDelta.get())
+        updateNotification(updatedMeta.apkName, totalEvents, "SAF ${type.label} • $fileName")
     }
 
     private fun startFileObserver(watchDir: File) {
@@ -618,6 +768,8 @@ class ApkCaptureService : Service() {
 
     private fun stopObserverAndCallbacks() {
         CaptureSessionManager.onLifecycleChanged = null
+        safPollJob?.cancel()
+        safPollJob = null
         fileObserver?.let {
             try {
                 it.stopWatching()

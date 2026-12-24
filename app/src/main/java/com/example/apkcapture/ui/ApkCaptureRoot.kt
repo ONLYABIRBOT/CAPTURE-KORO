@@ -285,6 +285,7 @@ fun ApkCaptureRoot(
                                 onClearSelection = { viewModel.clearSelection() },
                                 onOpenFolder = { viewModel.openFolder(it) },
                                 onNavigateUpFolder = { viewModel.navigateUpFolder() },
+                                onSafTreeGranted = { uri, target -> viewModel.onSafTreeGranted(uri, target) },
                                 onStartCapture = { entry ->
                                     viewModel.startCapture(context, entry)
                                     navigateTopLevel(ROUTE_LIVE)

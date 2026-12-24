@@ -46,6 +46,31 @@ object HashAndFileUtils {
         }
     }
 
+    fun computeSha256(context: Context, uriString: String, knownSizeBytes: Long = 0L): String? {
+        if (knownSizeBytes > MAX_HASH_BYTES) return null
+        return try {
+            val stream = SafAccessManager.openSafInputStream(context, uriString) ?: return null
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(HASH_BUFFER_SIZE)
+            stream.use { input ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    digest.update(buffer, 0, read)
+                }
+            }
+            val bytes = digest.digest()
+            val hex = StringBuilder(bytes.size * 2)
+            for (b in bytes) {
+                hex.append(Character.forDigit((b.toInt() shr 4) and 0xF, 16))
+                hex.append(Character.forDigit(b.toInt() and 0xF, 16))
+            }
+            hex.toString()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     @Suppress("DEPRECATION")
     fun readApkArchiveMetadata(context: Context, apkFile: File): ApkArchiveInfo? {
         if (!apkFile.exists() || !apkFile.isFile || !apkFile.canRead()) return null

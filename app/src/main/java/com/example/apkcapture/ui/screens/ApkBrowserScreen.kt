@@ -1,7 +1,9 @@
 package com.example.apkcapture.ui.screens
 
 import android.Manifest
+import android.app.Activity
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -35,6 +37,8 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.FolderOff
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Radar
@@ -75,6 +79,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.apkcapture.data.Formatters
+import com.example.apkcapture.data.SafAccessManager
 import com.example.apkcapture.model.ApkFileEntry
 import com.example.apkcapture.model.ApkSourceBucket
 import com.example.apkcapture.model.FileCategory
@@ -104,6 +109,7 @@ fun ApkBrowserScreen(
     onClearSelection: () -> Unit,
     onOpenFolder: (String) -> Unit,
     onNavigateUpFolder: () -> Boolean,
+    onSafTreeGranted: (Uri, String) -> Unit,
     onStartCapture: (ApkFileEntry) -> Unit,
     onWatchFolder: (String) -> Unit,
     onPreviewFile: (ApkFileEntry) -> Unit,
@@ -114,12 +120,34 @@ fun ApkBrowserScreen(
     val context = LocalContext.current
     var sortMenuExpanded by remember { mutableStateOf(false) }
     var pendingStartAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var pendingSafTargetPath by remember { mutableStateOf<String?>(null) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ ->
         pendingStartAction?.invoke()
         pendingStartAction = null
+    }
+
+    val safTreeLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val uri = result.data?.data
+        val target = pendingSafTargetPath ?: state.currentFolderPath
+        pendingSafTargetPath = null
+        if (result.resultCode == Activity.RESULT_OK && uri != null) {
+            onSafTreeGranted(uri, target)
+        }
+    }
+
+    fun requestSafAccessFor(targetPath: String) {
+        pendingSafTargetPath = targetPath
+        try {
+            val intent = SafAccessManager.buildOpenDocumentTreeIntent(targetPath)
+            safTreeLauncher.launch(intent)
+        } catch (_: Exception) {
+            onCopyMessage("Unable to open folder permission picker on this device.")
+        }
     }
 
     fun runWithNotificationPermission(action: () -> Unit) {
@@ -137,7 +165,12 @@ fun ApkBrowserScreen(
         action()
     }
 
-    BackHandler(enabled = state.mode == BrowserMode.FOLDERS && state.currentFolderPath != "/") {
+    val rootPath = remember { SafAccessManager.externalRootPath().trimEnd('/') }
+    BackHandler(
+        enabled = state.mode == BrowserMode.FOLDERS &&
+            state.currentFolderPath.trimEnd('/') != rootPath &&
+            state.currentFolderPath.trimEnd('/') != "/"
+    ) {
         onNavigateUpFolder()
     }
 
@@ -230,7 +263,7 @@ fun ApkBrowserScreen(
                 }
             }
 
-            // Mode toggle: All Files / Folders
+            // Mode toggle: Folders (default) / All Files
             SingleChoiceSegmentedButtonRow(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -244,7 +277,11 @@ fun ApkBrowserScreen(
                         modifier = Modifier.testTag("browser_mode_${mode.name.lowercase()}")
                     ) {
                         Text(
-                            text = if (mode == BrowserMode.ALL_FILES) "All Files (${state.allApks.size})" else "Folders",
+                            text = if (mode == BrowserMode.ALL_FILES) {
+                                "All Files (${state.allApks.size})"
+                            } else {
+                                "Folders"
+                            },
                             maxLines = 1
                         )
                     }
@@ -260,7 +297,29 @@ fun ApkBrowserScreen(
                 )
             }
 
-            if (state.mode == BrowserMode.ALL_FILES) {
+            if (state.mode == BrowserMode.FOLDERS) {
+                FoldersContent(
+                    state = state,
+                    isCapturing = isCapturing,
+                    activeApkPath = activeApkPath,
+                    onOpenFolder = onOpenFolder,
+                    onNavigateUp = { onNavigateUpFolder() },
+                    onRequestSafAccess = { path -> requestSafAccessFor(path) },
+                    onWatchCurrentFolder = {
+                        runWithNotificationPermission { onWatchFolder(state.currentFolderPath) }
+                    },
+                    onSelectEntry = { entry ->
+                        when {
+                            entry.isDirectory && entry.needsSafGrant -> requestSafAccessFor(entry.path)
+                            entry.isDirectory -> onOpenFolder(entry.path)
+                            state.selectedApk?.path == entry.path -> onClearSelection()
+                            else -> onSelectApk(entry)
+                        }
+                    },
+                    onPreviewFile = onPreviewFile,
+                    modifier = Modifier.weight(1f)
+                )
+            } else {
                 AllFilesContent(
                     state = state,
                     isCapturing = isCapturing,
@@ -271,24 +330,6 @@ fun ApkBrowserScreen(
                     onRescan = onRescan,
                     onSelectEntry = { entry ->
                         if (state.selectedApk?.path == entry.path) onClearSelection() else onSelectApk(entry)
-                    },
-                    onPreviewFile = onPreviewFile,
-                    modifier = Modifier.weight(1f)
-                )
-            } else {
-                FoldersContent(
-                    state = state,
-                    isCapturing = isCapturing,
-                    activeApkPath = activeApkPath,
-                    onOpenFolder = onOpenFolder,
-                    onNavigateUp = { onNavigateUpFolder() },
-                    onWatchCurrentFolder = {
-                        runWithNotificationPermission { onWatchFolder(state.currentFolderPath) }
-                    },
-                    onSelectEntry = { entry ->
-                        if (entry.isDirectory) onOpenFolder(entry.path)
-                        else if (state.selectedApk?.path == entry.path) onClearSelection()
-                        else onSelectApk(entry)
                     },
                     onPreviewFile = onPreviewFile,
                     modifier = Modifier.weight(1f)
@@ -373,142 +414,13 @@ fun ApkBrowserScreen(
 }
 
 @Composable
-private fun AllFilesContent(
-    state: BrowserUiState,
-    isCapturing: Boolean,
-    activeApkPath: String?,
-    onSearchChange: (String) -> Unit,
-    onCategorySelect: (FileCategory?) -> Unit,
-    onBucketSelect: (ApkSourceBucket?) -> Unit,
-    onRescan: () -> Unit,
-    onSelectEntry: (ApkFileEntry) -> Unit,
-    onPreviewFile: (ApkFileEntry) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Column(modifier = modifier.fillMaxWidth()) {
-        OutlinedTextField(
-            value = state.searchQuery,
-            onValueChange = onSearchChange,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp)
-                .testTag("apk_search_input"),
-            placeholder = {
-                Text(
-                    text = "Search .apk, .txt, .py, .json, path…",
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            },
-            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-            trailingIcon = {
-                if (state.searchQuery.isNotEmpty()) {
-                    IconButton(onClick = { onSearchChange("") }) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Clear search")
-                    }
-                }
-            },
-            singleLine = true,
-            shape = RoundedCornerShape(14.dp),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                focusedBorderColor = MaterialTheme.colorScheme.primary,
-                unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant
-            )
-        )
-
-        // File type chips
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            FilterChip(
-                selected = state.selectedCategory == null,
-                onClick = { onCategorySelect(null) },
-                label = { Text("All Types (${state.allApks.size})") }
-            )
-            FileCategory.entries.forEach { category ->
-                val count = state.allApks.count { it.fileCategory == category }
-                FilterChip(
-                    selected = state.selectedCategory == category,
-                    onClick = { onCategorySelect(if (state.selectedCategory == category) null else category) },
-                    label = { Text("${category.label} ($count)") }
-                )
-            }
-        }
-
-        // Source folder bucket chips
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            FilterChip(
-                selected = state.selectedBucket == null,
-                onClick = { onBucketSelect(null) },
-                label = { Text("All Folders") }
-            )
-            ApkSourceBucket.entries.forEach { bucket ->
-                val count = state.allApks.count { it.sourceBucket == bucket }
-                FilterChip(
-                    selected = state.selectedBucket == bucket,
-                    onClick = { onBucketSelect(if (state.selectedBucket == bucket) null else bucket) },
-                    label = { Text("${bucket.label} ($count)") }
-                )
-            }
-        }
-
-        if (!state.isScanning && state.filteredApks.isEmpty()) {
-            EmptyStorageView(
-                title = if (state.allApks.isEmpty()) "No Files Found" else "No Matching Files",
-                body = if (state.allApks.isEmpty()) {
-                    "Grant All Files Access and tap Rescan to index .apk, .txt, .py, .json, and other files across storage."
-                } else {
-                    "Try clearing your search or choosing a different file type or folder filter."
-                },
-                onRescan = onRescan,
-                modifier = Modifier.weight(1f)
-            )
-        } else {
-            LazyColumn(
-                modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(
-                    start = 16.dp,
-                    end = 16.dp,
-                    top = 6.dp,
-                    bottom = if (state.selectedApk != null) 112.dp else 20.dp
-                ),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                items(state.filteredApks, key = { it.path }) { entry ->
-                    val isSelected = state.selectedApk?.path == entry.path
-                    StorageEntryCard(
-                        entry = entry,
-                        isSelected = isSelected,
-                        isActivelyWatched = isCapturing && activeApkPath == entry.path,
-                        isEnriching = isSelected && state.isEnrichingSelection,
-                        onClick = { onSelectEntry(entry) },
-                        onPreview = { onPreviewFile(entry) }
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun FoldersContent(
     state: BrowserUiState,
     isCapturing: Boolean,
     activeApkPath: String?,
     onOpenFolder: (String) -> Unit,
     onNavigateUp: () -> Unit,
+    onRequestSafAccess: (String) -> Unit,
     onWatchCurrentFolder: () -> Unit,
     onSelectEntry: (ApkFileEntry) -> Unit,
     onPreviewFile: (ApkFileEntry) -> Unit,
@@ -556,14 +468,22 @@ private fun FoldersContent(
                         contentDescription = "Go to parent folder"
                     )
                 }
-                Text(
-                    text = Formatters.compactPath(state.currentFolderPath),
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = Formatters.compactPath(state.currentFolderPath),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (state.folderUsedSaf) {
+                        Text(
+                            text = "SAF UNLOCKED",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
                 OutlinedButton(
                     onClick = onWatchCurrentFolder,
                     shape = RoundedCornerShape(10.dp),
@@ -579,18 +499,63 @@ private fun FoldersContent(
             }
         }
 
-        if (state.folderError != null) {
-            EmptyStorageView(
-                title = "Folder Restricted",
-                body = "${state.folderError} Note: On Android 11+, some system-owned Android/data or Android/obb subfolders are protected by the OS even with All Files Access.",
-                onRescan = { onOpenFolder(state.currentFolderPath) },
-                modifier = Modifier.weight(1f)
-            )
-        } else if (!state.isLoadingFolder && state.folderEntries.isEmpty()) {
+        // Inline SAF Permission Grant banner for Android/data, Android/obb, or protected app subfolders
+        if (state.folderCanRequestSaf && state.folderHintMessage != null) {
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Key,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = state.folderHintMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { onRequestSafAccess(state.currentFolderPath) },
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("grant_folder_saf_button")
+                        ) {
+                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                if (state.folderIsAndroidDataOrObbRoot) "Grant Access" else "Grant Folder Access"
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!state.isLoadingFolder && state.folderEntries.isEmpty() && !state.folderCanRequestSaf) {
             EmptyStorageView(
                 title = "Empty Folder",
-                body = "This directory currently has no visible files or subfolders.",
-                onRescan = { onOpenFolder(state.currentFolderPath) },
+                body = "This folder currently has no visible files or subfolders.",
+                onAction = { onOpenFolder(state.currentFolderPath) },
+                actionLabel = "Refresh",
                 modifier = Modifier.weight(1f)
             )
         } else {
@@ -599,7 +564,7 @@ private fun FoldersContent(
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     end = 16.dp,
-                    top = 8.dp,
+                    top = 6.dp,
                     bottom = if (state.selectedApk != null) 112.dp else 20.dp
                 ),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -621,10 +586,140 @@ private fun FoldersContent(
 }
 
 @Composable
+private fun AllFilesContent(
+    state: BrowserUiState,
+    isCapturing: Boolean,
+    activeApkPath: String?,
+    onSearchChange: (String) -> Unit,
+    onCategorySelect: (FileCategory?) -> Unit,
+    onBucketSelect: (ApkSourceBucket?) -> Unit,
+    onRescan: () -> Unit,
+    onSelectEntry: (ApkFileEntry) -> Unit,
+    onPreviewFile: (ApkFileEntry) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(modifier = modifier.fillMaxWidth()) {
+        OutlinedTextField(
+            value = state.searchQuery,
+            onValueChange = onSearchChange,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp)
+                .testTag("apk_search_input"),
+            placeholder = {
+                Text(
+                    text = "Search .apk, .txt, .py, .json, path…",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+            trailingIcon = {
+                if (state.searchQuery.isNotEmpty()) {
+                    IconButton(onClick = { onSearchChange("") }) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Clear search")
+                    }
+                }
+            },
+            singleLine = true,
+            shape = RoundedCornerShape(14.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                focusedBorderColor = MaterialTheme.colorScheme.primary,
+                unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant
+            )
+        )
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilterChip(
+                selected = state.selectedCategory == null,
+                onClick = { onCategorySelect(null) },
+                label = { Text("All Types (${state.allApks.size})") }
+            )
+            FileCategory.entries.forEach { category ->
+                val count = state.allApks.count { it.fileCategory == category }
+                FilterChip(
+                    selected = state.selectedCategory == category,
+                    onClick = { onCategorySelect(if (state.selectedCategory == category) null else category) },
+                    label = { Text("${category.label} ($count)") }
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilterChip(
+                selected = state.selectedBucket == null,
+                onClick = { onBucketSelect(null) },
+                label = { Text("All Folders") }
+            )
+            ApkSourceBucket.entries.forEach { bucket ->
+                val count = state.allApks.count { it.sourceBucket == bucket }
+                FilterChip(
+                    selected = state.selectedBucket == bucket,
+                    onClick = { onBucketSelect(if (state.selectedBucket == bucket) null else bucket) },
+                    label = { Text("${bucket.label} ($count)") }
+                )
+            }
+        }
+
+        if (!state.isScanning && state.filteredApks.isEmpty()) {
+            EmptyStorageView(
+                title = if (state.allApks.isEmpty()) "No Files Found" else "No Matching Files",
+                body = if (state.allApks.isEmpty()) {
+                    "Grant folder access in the Folders tab (especially for Android/data) or tap Rescan to index storage files."
+                } else {
+                    "Try clearing your search or choosing a different file type or folder filter."
+                },
+                onAction = onRescan,
+                actionLabel = "Rescan",
+                modifier = Modifier.weight(1f)
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 6.dp,
+                    bottom = if (state.selectedApk != null) 112.dp else 20.dp
+                ),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                items(state.filteredApks, key = { it.path }) { entry ->
+                    val isSelected = state.selectedApk?.path == entry.path
+                    StorageEntryCard(
+                        entry = entry,
+                        isSelected = isSelected,
+                        isActivelyWatched = isCapturing && activeApkPath == entry.path,
+                        isEnriching = isSelected && state.isEnrichingSelection,
+                        onClick = { onSelectEntry(entry) },
+                        onPreview = { onPreviewFile(entry) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun EmptyStorageView(
     title: String,
     body: String,
-    onRescan: () -> Unit,
+    onAction: () -> Unit,
+    actionLabel: String,
     modifier: Modifier = Modifier
 ) {
     Box(
@@ -655,13 +750,13 @@ private fun EmptyStorageView(
             Text(text = body, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(modifier = Modifier.height(4.dp))
             Button(
-                onClick = onRescan,
+                onClick = onAction,
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.testTag("empty_rescan_button")
             ) {
                 Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Refresh")
+                Text(actionLabel)
             }
         }
     }

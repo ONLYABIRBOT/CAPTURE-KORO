@@ -146,11 +146,23 @@ fun StorageEntryCard(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)
                         )
-                        if (!entry.isReadable) {
+                        if (entry.needsSafGrant) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                                shape = RoundedCornerShape(4.dp)
+                            ) {
+                                Text(
+                                    text = "TAP TO ALLOW",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                            }
+                        } else if (!entry.isReadable) {
                             Icon(
                                 imageVector = Icons.Rounded.Lock,
-                                contentDescription = "Restricted by Android OS",
-                                tint = MaterialTheme.colorScheme.error,
+                                contentDescription = "Needs folder permission",
+                                tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(14.dp)
                             )
                         }
@@ -169,7 +181,11 @@ fun StorageEntryCard(
                         }
                     }
                     Text(
-                        text = Formatters.compactPath(entry.path),
+                        text = if (entry.isDirectory && !entry.packageName.isNullOrBlank()) {
+                            "${entry.packageName} • ${Formatters.compactPath(entry.path)}"
+                        } else {
+                            Formatters.compactPath(entry.path)
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 2,
@@ -179,8 +195,8 @@ fun StorageEntryCard(
                 if (entry.isDirectory) {
                     Icon(
                         imageVector = Icons.Rounded.ChevronRight,
-                        contentDescription = "Open folder",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        contentDescription = if (entry.needsSafGrant) "Grant access and open folder" else "Open folder",
+                        tint = if (entry.needsSafGrant) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 } else if (canPreview && onPreview != null) {
                     IconButton(onClick = onPreview) {

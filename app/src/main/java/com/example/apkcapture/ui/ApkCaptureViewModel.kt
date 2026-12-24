@@ -2,10 +2,12 @@ package com.example.apkcapture.ui
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.apkcapture.data.ApkScanner
 import com.example.apkcapture.data.QuickFolderShortcut
+import com.example.apkcapture.data.SafAccessManager
 import com.example.apkcapture.data.SessionStorageRepository
 import com.example.apkcapture.data.StoragePermissionHelper
 import com.example.apkcapture.data.TextPreviewResult
@@ -31,13 +33,13 @@ enum class ApkSortOrder(val label: String) {
 }
 
 enum class BrowserMode(val label: String) {
-    ALL_FILES("All Files"),
-    FOLDERS("Folders")
+    FOLDERS("Folders"),
+    ALL_FILES("All Files")
 }
 
 data class BrowserUiState(
     val hasStorageAccess: Boolean = false,
-    val mode: BrowserMode = BrowserMode.ALL_FILES,
+    val mode: BrowserMode = BrowserMode.FOLDERS,
     val isScanning: Boolean = false,
     val allApks: List<ApkFileEntry> = emptyList(),
     val filteredApks: List<ApkFileEntry> = emptyList(),
@@ -53,7 +55,11 @@ data class BrowserUiState(
     val currentFolderPath: String = "",
     val folderEntries: List<ApkFileEntry> = emptyList(),
     val isLoadingFolder: Boolean = false,
-    val folderError: String? = null,
+    val folderHintMessage: String? = null,
+    val folderUsedSaf: Boolean = false,
+    val folderCanRequestSaf: Boolean = false,
+    val folderIsAndroidDataOrObbRoot: Boolean = false,
+    val safGrantCount: Int = 0,
     val quickFolders: List<QuickFolderShortcut> = emptyList(),
     // File preview modal state
     val previewTarget: ApkFileEntry? = null,
@@ -80,7 +86,8 @@ class ApkCaptureViewModel(application: Application) : AndroidViewModel(applicati
         BrowserUiState(
             hasStorageAccess = StoragePermissionHelper.hasAllFilesAccess(application),
             currentFolderPath = scanner.externalRootPath(),
-            quickFolders = scanner.buildQuickFolders()
+            quickFolders = scanner.buildQuickFolders(),
+            safGrantCount = SafAccessManager.getPersistedGrants(application).size
         )
     )
     val browserState: StateFlow<BrowserUiState> = _browserState.asStateFlow()
@@ -98,8 +105,8 @@ class ApkCaptureViewModel(application: Application) : AndroidViewModel(applicati
 
     init {
         if (_browserState.value.hasStorageAccess) {
-            scanApks()
             openFolder(scanner.externalRootPath())
+            scanApks()
         }
         loadSessions()
 
@@ -125,10 +132,31 @@ class ApkCaptureViewModel(application: Application) : AndroidViewModel(applicati
     fun refreshStoragePermission() {
         val granted = StoragePermissionHelper.hasAllFilesAccess(getApplication())
         val previouslyGranted = _browserState.value.hasStorageAccess
-        _browserState.update { it.copy(hasStorageAccess = granted) }
+        val grantCount = SafAccessManager.getPersistedGrants(getApplication()).size
+        _browserState.update { it.copy(hasStorageAccess = granted, safGrantCount = grantCount) }
         if (granted && (!previouslyGranted || _browserState.value.lastScanCount == null)) {
-            scanApks()
             openFolder(_browserState.value.currentFolderPath.ifBlank { scanner.externalRootPath() })
+            scanApks()
+        }
+    }
+
+    fun onSafTreeGranted(treeUri: Uri, targetPath: String) {
+        val app = getApplication<Application>()
+        val persisted = SafAccessManager.persistTreePermission(app, treeUri)
+        val grantCount = SafAccessManager.getPersistedGrants(app).size
+        _browserState.update { it.copy(safGrantCount = grantCount) }
+        if (persisted) {
+            val grantedRel = SafAccessManager.extractRelativePathFromTreeUri(treeUri)
+            val openPath = if (!grantedRel.isNullOrBlank()) {
+                SafAccessManager.toAbsolutePath(grantedRel)
+            } else {
+                targetPath
+            }
+            _snackbarMessage.value = "Folder access granted & saved"
+            openFolder(openPath)
+            scanApks()
+        } else {
+            _snackbarMessage.value = "Could not persist folder permission. Please try again."
         }
     }
 
@@ -136,6 +164,8 @@ class ApkCaptureViewModel(application: Application) : AndroidViewModel(applicati
         _browserState.update { it.copy(mode = mode, selectedApk = null) }
         if (mode == BrowserMode.FOLDERS) {
             openFolder(_browserState.value.currentFolderPath.ifBlank { scanner.externalRootPath() })
+        } else if (_browserState.value.lastScanCount == null) {
+            scanApks()
         }
     }
 
@@ -182,42 +212,32 @@ class ApkCaptureViewModel(application: Application) : AndroidViewModel(applicati
             it.copy(
                 currentFolderPath = path,
                 isLoadingFolder = true,
-                folderError = null
+                folderHintMessage = null,
+                selectedApk = null
             )
         }
         viewModelScope.launch {
-            val result = scanner.listDirectoryContents(path, includeHidden = includeHidden)
-            result.fold(
-                onSuccess = { entries ->
-                    _browserState.update { state ->
-                        if (state.currentFolderPath == path) {
-                            state.copy(
-                                folderEntries = entries,
-                                isLoadingFolder = false,
-                                folderError = null
-                            )
-                        } else state
-                    }
-                },
-                onFailure = { error ->
-                    _browserState.update { state ->
-                        if (state.currentFolderPath == path) {
-                            state.copy(
-                                folderEntries = emptyList(),
-                                isLoadingFolder = false,
-                                folderError = error.localizedMessage ?: "Folder cannot be opened."
-                            )
-                        } else state
-                    }
-                }
-            )
+            val listing = scanner.listDirectoryContents(path, includeHidden = includeHidden)
+            _browserState.update { state ->
+                if (state.currentFolderPath == path) {
+                    state.copy(
+                        folderEntries = listing.entries,
+                        isLoadingFolder = false,
+                        folderUsedSaf = listing.usedSaf,
+                        folderCanRequestSaf = listing.canRequestSafHere,
+                        folderIsAndroidDataOrObbRoot = listing.isAndroidDataOrObbRoot,
+                        folderHintMessage = listing.message,
+                        safGrantCount = SafAccessManager.getPersistedGrants(getApplication()).size
+                    )
+                } else state
+            }
         }
     }
 
     fun navigateUpFolder(): Boolean {
-        val current = _browserState.value.currentFolderPath
+        val current = _browserState.value.currentFolderPath.trimEnd('/')
         val parent = File(current).parent ?: return false
-        if (parent == current) return false
+        if (parent == current || current.isEmpty()) return false
         openFolder(parent)
         return true
     }
@@ -338,7 +358,7 @@ class ApkCaptureViewModel(application: Application) : AndroidViewModel(applicati
 
     fun startCapture(context: Context, entry: ApkFileEntry) {
         CaptureSessionManager.startCapture(context, entry.path, entry.name)
-        _snackbarMessage.value = "Monitoring ${entry.name} (FileObserver active)"
+        _snackbarMessage.value = "Monitoring ${entry.name}"
     }
 
     fun startWatchingFolder(context: Context, folderPath: String) {

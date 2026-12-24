@@ -64,7 +64,9 @@ data class ApkFileEntry(
     val versionCode: Long? = null,
     val minSdk: Int? = null,
     val targetSdk: Int? = null,
-    val permissionCount: Int? = null
+    val permissionCount: Int? = null,
+    val contentUri: String? = null,
+    val needsSafGrant: Boolean = false
 )
 
 enum class CaptureEventType(val label: String, val isFileEvent: Boolean) {
